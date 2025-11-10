@@ -59,6 +59,24 @@ const getNestedResource = async (parentResource: string, parentId: number, resou
   return await api.get(urlPath).text(); // don't parse body as json
 };
 
+// 既存の listResources/getResource 群の直下あたりに追記
+const postResource = async (resource: string, body: unknown): Promise<string> => {
+  // ky は { json } を渡すと JSON.stringify してくれます
+  return await api.post(resource, { json: body }).text(); // JSON API を文字列のまま返す
+};
+
+// action_value 内の boolean を "true"/"false" へ（API仕様）
+function stringifyBooleans(obj: Record<string, unknown> = {}): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === "boolean") out[k] = v ? "true" : "false";
+    else if (Array.isArray(v)) out[k] = v.map((x) => typeof x === "boolean" ? (x ? "true" : "false") : x);
+    else if (v && typeof v === "object") out[k] = stringifyBooleans(v as Record<string, unknown>);
+    else out[k] = v;
+  }
+  return out;
+}
+
 server.tool(
   "list-jobs",
   "List all jobs with pagination. ジョブの一覧を取得（ページネーションあり）。",
@@ -82,6 +100,120 @@ server.tool(
           type: 'text',
           text: `Couldn't list jobs. pageNumber=${pageNumber} pageSize=${pageSize}`,
         }],
+        isError: true,
+      };
+    }
+  }
+);
+
+server.tool(
+  "create-job",
+  "Create a job (POST /jobs). ジョブを作成します。action_value の boolean は 'true'/'false' 文字列に変換。",
+  {
+    name: z.string(),
+    group_id: z.number(),
+    for_workflow: z.boolean().optional(),
+    aws_account_id: z.number().optional(),
+    aws_account_ids: z.array(z.number()).optional(), // bulk_* アクション用（aws_account_id とは排他）
+    google_cloud_account_id: z.number().optional(),
+    rule_type: z.enum(["cron","immediate_execution","webhook","schedule","sqs_v2","amazon_sns","no_rule"]),
+    rule_value: z.record(z.any()).optional(),        // そのまま渡す
+    action_type: z.string(),
+    action_value: z.record(z.any()),                 // 後段で boolean を文字列化
+    allow_runtime_action_values: z.boolean().optional(),
+    effective_date: z.string().optional(),           // yyyy/mm/dd (JST)
+    expiration_date: z.string().optional(),          // yyyy/mm/dd (JST)
+    completed_post_process_id: z.array(z.number()).optional(),
+    failed_post_process_id: z.array(z.number()).optional(),
+  },
+  async (args) => {
+    const {
+      aws_account_id, aws_account_ids,
+      allow_runtime_action_values, action_value,
+      ...rest
+    } = args;
+
+    // 相関バリデーション（API仕様に準拠）
+    if (aws_account_id && aws_account_ids) {
+      return {
+        content: [{ type: "text", text: "Couldn't create a job. Specify either aws_account_id or aws_account_ids, not both." }],
+        isError: true,
+      };
+    }
+    if (allow_runtime_action_values && action_value && Object.keys(action_value).length > 0) {
+      return {
+        content: [{ type: "text", text: "Couldn't create a job. allow_runtime_action_values=true requires empty action_value." }],
+        isError: true,
+      };
+    }
+
+    // boolean を "true"/"false" 文字列化
+    const payload = {
+      ...rest,
+      ...(aws_account_id ? { aws_account_id } : {}),
+      ...(aws_account_ids ? { aws_account_ids } : {}),
+      allow_runtime_action_values,
+      action_value: stringifyBooleans(action_value as Record<string, unknown>),
+    };
+
+    try {
+      const text = await postResource("jobs", payload);
+      return {
+        content: [{ type: "text", text }],
+        isError: false,
+      };
+    } catch (error: any) {
+      console.error("Fetch error: ", error);
+      return {
+        content: [{ type: "text", text: `Couldn't create a job. ${error?.message ?? ""}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// ジョブワークフロー作成: POST /job_workflows
+server.tool(
+  "create-job-workflow",
+  "Create a job workflow (POST /job_workflows). ジョブワークフローを作成します。",
+  {
+    name: z.string(),
+    group_id: z.number(),
+    first_job_id: z.number(),
+    following_job_ids: z.array(z.number()).optional(), // 後続ジョブ
+  },
+  async ({ name, group_id, first_job_id, following_job_ids }) => {
+    // payload 組み立て（following_job_ids は空配列や未指定なら省略）
+    const payload: Record<string, unknown> = {
+      name,
+      group_id,
+      first_job_id,
+      ...(following_job_ids && following_job_ids.length
+        ? { following_job_ids }
+        : {}),
+    };
+
+    // 任意の軽い相関チェック（重複/自身の混入を防ぐ）
+    if (following_job_ids?.includes(first_job_id)) {
+      return {
+        content: [{ type: "text", text: "Couldn't create a job workflow. following_job_ids に first_job_id を含めないでください。" }],
+        isError: true,
+      };
+    }
+    if (following_job_ids && new Set(following_job_ids).size !== following_job_ids.length) {
+      return {
+        content: [{ type: "text", text: "Couldn't create a job workflow. following_job_ids に重複があります。" }],
+        isError: true,
+      };
+    }
+
+    try {
+      const text = await postResource("job_workflows", payload);
+      return { content: [{ type: "text", text }], isError: false };
+    } catch (error: any) {
+      console.error("Fetch error: ", error);
+      return {
+        content: [{ type: "text", text: `Couldn't create a job workflow. ${error?.message ?? ""}` }],
         isError: true,
       };
     }
